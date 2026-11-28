@@ -16,3 +16,5 @@ MAKEFUN_INPUT_DIR=./input MAKEFUN_OUTPUT_DIR=./output node main.ts
 ```
 
 The driver writes `output/answers.json` in input order.
+
+The optional 16-bit WebAssembly frontier is compiled from `frontier.wat` with WABT 1.0.39. Rebuild with `wat2wasm frontier.wat -o frontier.wasm`. The committed module runs without a compiler at grading time. Larger frontiers use the JavaScript implementation.

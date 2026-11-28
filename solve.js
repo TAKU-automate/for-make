@@ -1,4 +1,50 @@
 // SPDX-License-Identifier: MIT
+import { readFileSync } from 'node:fs';
+
+let frontierModule;
+function searchWasm(a, b, start, n, m, maxEdits, oldOnly, newOnly) {
+  frontierModule ??= new WebAssembly.Module(readFileSync(new URL('./frontier.wasm', import.meta.url)));
+  const { memory, row } = new WebAssembly.Instance(frontierModule).exports;
+  const oldCounts = (n + m) * 4;
+  const newCounts = oldCounts + (n + 1) * 4;
+  const inputSize = newCounts + (m + 1) * 4;
+  function reserve(end) {
+    const missingPages = Math.ceil((end - memory.buffer.byteLength) / 65536);
+    if (missingPages > 0) memory.grow(missingPages);
+  }
+  reserve(inputSize + 6);
+  const input = new Uint32Array(memory.buffer, 0, n + m);
+  input.set(a);
+  input.set(b, n);
+  new Uint32Array(memory.buffer, oldCounts, n + 1).set(oldOnly);
+  new Uint32Array(memory.buffer, newCounts, m + 1).set(newOnly);
+  new Uint16Array(memory.buffer, inputSize, 3)[1] = 1;
+  const offsets = [inputSize];
+  const lengths = [3];
+  const origins = [0];
+  let offset = inputSize + 6;
+  const target = n - m;
+
+  for (let edits = 1; edits <= maxEdits; edits++) {
+    const remaining = maxEdits - edits;
+    // Even a perfect continuation can shift only one diagonal per edit.
+    let low = Math.max(-m, -edits, target - remaining);
+    low += (low + edits) & 1;
+    const high = Math.min(n, edits, target + remaining);
+    const width = ((high - low) >> 1) + 1;
+    const length = width + 2;
+    reserve(offset + length * 2);
+    offsets.push(offset);
+    lengths.push(length);
+    origins.push(low);
+    if (row(0, n * 4, n, m, offsets[edits - 1], offset, low, origins[edits - 1], width, oldCounts, newCounts, remaining)) {
+      const trace = offsets.map((position, i) => new Uint16Array(memory.buffer, position, lengths[i]));
+      return recover(trace, origins, start, n, m);
+    }
+    offset += length * 2;
+  }
+  throw new Error('Edit search did not reach both ends');
+}
 
 function lines(text) {
   const result = [];
@@ -69,7 +115,111 @@ function middleChanges(a, b, start, n, m) {
     }
   }
   if (!hasMatch) return [{ old: start, next: start, dels: n, ins: m }];
-  return search(oldLines, newLines, start, n, m);
+  const frequencies = new Uint32Array(ids.size + 1);
+  for (const line of newLines) frequencies[line]++;
+  if (n >= 65535) return search(oldLines, newLines, start, n, m);
+  const matched = orderedMatchBound(oldLines, newLines, frequencies);
+  const maxEdits = n + m - 2 * matched;
+  // Bound both coordinates and the size of the contiguous Wasm trace.
+  if (2 * (n + m) * (maxEdits + 3) >= 0x70000000) {
+    return search(oldLines, newLines, start, n, m);
+  }
+  const oldOnly = remainingUnmatched(oldLines, (line) => frequencies[line] === 0);
+  const newOnly = remainingUnmatched(newLines, (line) => line === 0);
+  return searchWasm(oldLines, newLines, start, n, m, maxEdits, oldOnly, newOnly);
+}
+
+// Hunt–Szymanski's match-position LIS supplies an upper bound on edit
+// distance. Ignore very frequent lines to cap work on repetitive inputs.
+function remainingUnmatched(lines, missing) {
+  const counts = new Uint32Array(lines.length + 1);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    counts[i] = counts[i + 1] + Number(missing(lines[i]));
+  }
+  return counts;
+}
+
+function orderedMatchBound(oldLines, newLines, frequencies) {
+  const next = new Int32Array(newLines.length);
+  const heads = new Int32Array(frequencies.length);
+  heads.fill(-1);
+  for (let i = 0; i < newLines.length; i++) {
+    const line = newLines[i];
+    next[i] = heads[line];
+    heads[line] = i;
+  }
+
+  const tails = new Int32Array(Math.min(oldLines.length, newLines.length));
+  const nodes = new Int32Array(tails.length);
+  const oldPositions = [];
+  const newPositions = [];
+  const links = [];
+  let matches = 0;
+  for (let x = 0; x < oldLines.length; x++) {
+    const line = oldLines[x];
+    if (frequencies[line] > 8) continue;
+    // Descending positions prevent reusing the same old line.
+    for (let i = heads[line]; i !== -1; i = next[i]) {
+      let slot = matches;
+      if (matches > 0 && i <= tails[matches - 1]) {
+        let low = 0;
+        let high = matches - 1;
+        while (low < high) {
+          const mid = (low + high) >>> 1;
+          if (tails[mid] < i) low = mid + 1;
+          else high = mid;
+        }
+        slot = low;
+        if (i === tails[slot]) continue;
+      } else {
+        matches++;
+      }
+      tails[slot] = i;
+      links.push(slot === 0 ? -1 : nodes[slot - 1]);
+      nodes[slot] = oldPositions.length;
+      oldPositions.push(x);
+      newPositions.push(i);
+    }
+  }
+  if (matches === 0) return 0;
+  // Supplement the ordered anchors with additional feasible matches inside
+  // each gap. The anchor choices bound the search and never enter the patch.
+  let endA = oldLines.length;
+  let endB = newLines.length;
+  for (let node = nodes[matches - 1]; node !== -1; node = links[node]) {
+    const x = oldPositions[node];
+    const y = newPositions[node];
+    matches += gapMatches(oldLines, newLines, x + 1, y + 1, endA, endB);
+    endA = x;
+    endB = y;
+  }
+  return matches + gapMatches(oldLines, newLines, 0, 0, endA, endB);
+}
+
+function gapMatches(a, b, x, y, endA, endB) {
+  let matched = 0;
+  while (x < endA && y < endB && a[x] === b[y]) {
+    matched++;
+    x++;
+    y++;
+  }
+  while (x < endA && y < endB && a[endA - 1] === b[endB - 1]) {
+    matched++;
+    endA--;
+    endB--;
+  }
+  const width = endB - y;
+  if (width === 0 || x === endA || width * (endA - x) > 256) return matched;
+  const previous = new Uint16Array(width + 1);
+  for (; x < endA; x++) {
+    let diagonal = 0;
+    for (let j = 0; j < width; j++) {
+      const up = previous[j + 1];
+      previous[j + 1] = a[x] === b[y + j] ? diagonal + 1 : Math.max(up, previous[j]);
+      diagonal = up;
+    }
+  }
+  return matched + previous[width];
 }
 
 // Endpoints store x + 1. A deletion consumes one old line, so its
