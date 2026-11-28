@@ -5,7 +5,9 @@ let frontierModule;
 function searchWasm(a, b, start, n, m, maxEdits, oldOnly, newOnly) {
   frontierModule ??= new WebAssembly.Module(readFileSync(new URL('./frontier.wasm', import.meta.url)));
   const { memory, row } = new WebAssembly.Instance(frontierModule).exports;
-  const oldCounts = (n + m) * 4;
+  // The kernel reports the first and last surviving diagonals in two i32s.
+  const boundsSize = 8;
+  const oldCounts = boundsSize + Math.ceil((n + m) / 2) * 4;
   const newCounts = oldCounts + (n + 1) * 4;
   const inputSize = newCounts + (m + 1) * 4;
   function reserve(end) {
@@ -13,7 +15,7 @@ function searchWasm(a, b, start, n, m, maxEdits, oldOnly, newOnly) {
     if (missingPages > 0) memory.grow(missingPages);
   }
   reserve(inputSize + 6);
-  const input = new Uint32Array(memory.buffer, 0, n + m);
+  const input = new Uint16Array(memory.buffer, boundsSize, n + m);
   input.set(a);
   input.set(b, n);
   new Uint32Array(memory.buffer, oldCounts, n + 1).set(oldOnly);
@@ -24,23 +26,31 @@ function searchWasm(a, b, start, n, m, maxEdits, oldOnly, newOnly) {
   const origins = [0];
   let offset = inputSize + 6;
   const target = n - m;
+  let firstActive = 0;
+  let lastActive = 0;
+  let bounds = new Int32Array(memory.buffer, 0, 2);
 
   for (let edits = 1; edits <= maxEdits; edits++) {
     const remaining = maxEdits - edits;
-    // Even a perfect continuation can shift only one diagonal per edit.
-    let low = Math.max(-m, -edits, target - remaining);
+    // Any reachable diagonal is one step from a surviving predecessor.
+    // The remaining edits also limit how far it can be from the target.
+    let low = Math.max(-m, firstActive - 1, target - remaining);
     low += (low + edits) & 1;
-    const high = Math.min(n, edits, target + remaining);
+    const high = Math.min(n, lastActive + 1, target + remaining);
     const width = ((high - low) >> 1) + 1;
     const length = width + 2;
     reserve(offset + length * 2);
     offsets.push(offset);
     lengths.push(length);
     origins.push(low);
-    if (row(0, n * 4, n, m, offsets[edits - 1], offset, low, origins[edits - 1], width, oldCounts, newCounts, remaining)) {
+    if (row(boundsSize, boundsSize + n * 2, n, m, offsets[edits - 1], offset, low, origins[edits - 1], width, oldCounts, newCounts, remaining)) {
       const trace = offsets.map((position, i) => new Uint16Array(memory.buffer, position, lengths[i]));
       return recover(trace, origins, start, n, m);
     }
+    // Growing linear memory invalidates existing typed-array views.
+    if (bounds.byteLength === 0) bounds = new Int32Array(memory.buffer, 0, 2);
+    firstActive = bounds[0];
+    lastActive = bounds[1];
     offset += length * 2;
   }
   throw new Error('Edit search did not reach both ends');
