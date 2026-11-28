@@ -12,9 +12,12 @@ function lines(text) {
 }
 
 // Each frontier value encodes the old endpoint plus one, so zero represents
-// an unreachable diagonal. A negative value records an insertion.
+// an unreachable diagonal. Backtracking repeats the same tie-break.
 function search(a, b, start, n, m) {
-  const trace = [Int32Array.of(1)];
+  const Row = n < 65535 ? Uint16Array : Uint32Array;
+  // One unreachable sentinel at either end lets the edge diagonals use
+  // the same predecessor reads as the interior.
+  const trace = [Row.of(0, 1, 0)];
   const origins = [0];
   for (let edits = 1; edits <= n + m; edits++) {
     const previous = trace[edits - 1];
@@ -22,26 +25,21 @@ function search(a, b, start, n, m) {
     let low = Math.max(-m, -edits);
     low += (low + edits) & 1;
     const high = Math.min(n, edits);
-    const row = new Int32Array(((high - low) >> 1) + 1);
+    const row = new Row(((high - low) >> 1) + 3);
     trace.push(row);
     origins.push(low);
 
-    for (let i = 0, k = low; i < row.length; i++, k += 2) {
-      const index = (k - 1 - previousLow) >> 1;
-      const left = Math.abs(previous[index] | 0);
-      const right = Math.abs(previous[index + 1] | 0);
-      const deletion = left > 0 && left <= n ? left : -1;
-      const insertion = right > 0 && right - 1 - k <= m ? right - 1 : -1;
-      if (deletion < 0 && insertion < 0) continue;
-      const remove = deletion >= insertion;
-      let x = remove ? deletion : insertion;
+    for (let i = 1, k = low; i < row.length - 1; i++, k += 2) {
+      const index = ((k - 1 - previousLow) >> 1) + 1;
+      let x = chooseEndpoint(previous[index], previous[index + 1], k, n, m);
+      if (x < 0) continue;
       let y = x - k;
       while (x < n && y < m && a[x] === b[y]) {
         x++;
         y++;
       }
-      row[i] = remove ? x + 1 : -x - 1;
-      if (x === n && y === m) return recover(trace, origins, start, x, y);
+      row[i] = x + 1;
+      if (x === n && y === m) return recover(trace, origins, start, n, m);
     }
   }
   throw new Error('Edit search did not reach both ends');
@@ -74,14 +72,30 @@ function middleChanges(a, b, start, n, m) {
   return search(oldLines, newLines, start, n, m);
 }
 
-function recover(trace, origins, start, x, y) {
+// Endpoints store x + 1. A deletion consumes one old line, so its
+// candidate is left; an insertion preserves the old position right - 1.
+function chooseEndpoint(left, right, diagonal, oldLength, newLength) {
+  const deletion = left > 0 && left <= oldLength;
+  if (deletion && left >= right - 1) return left;
+  const insertion = right - 1;
+  if (insertion >= 0 && insertion - diagonal <= newLength) return insertion;
+  return deletion ? left : -1;
+}
+
+function recover(trace, origins, start, n, m) {
+  let x = n;
+  let y = m;
   const changes = [];
   let pending;
   for (let edits = trace.length - 1; edits > 0; edits--) {
     const k = x - y;
-    const remove = trace[edits][(k - origins[edits]) >> 1] > 0;
+    const previous = trace[edits - 1];
+    const index = ((k - 1 - origins[edits - 1]) >> 1) + 1;
+    const left = previous[index];
+    const right = previous[index + 1];
+    const remove = left !== 0 && chooseEndpoint(left, right, k, n, m) === left;
     const previousK = remove ? k - 1 : k + 1;
-    const old = Math.abs(trace[edits - 1][(previousK - origins[edits - 1]) >> 1]) - 1;
+    const old = (remove ? left : right) - 1;
     const next = old - previousK;
     if (!pending || x !== old + Number(remove)) {
       pending = { old: 0, next: 0, dels: 0, ins: 0 };
