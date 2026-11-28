@@ -36,7 +36,7 @@ function search(a, b, start, n, m) {
       const remove = deletion >= insertion;
       let x = remove ? deletion : insertion;
       let y = x - k;
-      while (x < n && y < m && a[start + x] === b[start + y]) {
+      while (x < n && y < m && a[x] === b[y]) {
         x++;
         y++;
       }
@@ -45,6 +45,33 @@ function search(a, b, start, n, m) {
     }
   }
   throw new Error('Edit search did not reach both ends');
+}
+
+// Intern only the changed middle. Integer equality keeps string comparisons
+// out of the frontier and lets disjoint inputs skip the search entirely.
+function middleChanges(a, b, start, n, m) {
+  const ids = new Map();
+  const oldLines = new Int32Array(n);
+  const newLines = new Int32Array(m);
+  for (let i = 0; i < n; i++) {
+    const line = a[start + i];
+    let id = ids.get(line);
+    if (id === undefined) {
+      id = ids.size + 1;
+      ids.set(line, id);
+    }
+    oldLines[i] = id;
+  }
+  let hasMatch = false;
+  for (let i = 0; i < m; i++) {
+    const id = ids.get(b[start + i]);
+    if (id !== undefined) {
+      newLines[i] = id;
+      hasMatch = true;
+    }
+  }
+  if (!hasMatch) return [{ old: start, next: start, dels: n, ins: m }];
+  return search(oldLines, newLines, start, n, m);
 }
 
 function recover(trace, origins, start, x, y) {
@@ -129,7 +156,7 @@ export function run(input) {
   }
   const n = endA - start;
   const m = endB - start;
-  const changes = n && m ? search(a, b, start, n, m)
+  const changes = n && m ? middleChanges(a, b, start, n, m)
     : n || m ? [{ old: start, next: start, dels: n, ins: m }] : [];
   return writePatch(a, b, changes);
 }
