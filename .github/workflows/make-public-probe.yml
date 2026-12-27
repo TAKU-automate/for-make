@@ -1,0 +1,20 @@
+name: make.fun public connectivity
+on:
+  push:
+    branches: [ops/actions-probe]
+    paths: [.github/workflows/make-public-probe.yml]
+permissions: {}
+jobs:
+  read-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify two public endpoints without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in skill.md terms; do
+            code=$(curl --proto '=https' --max-time 20 --silent --show-error --output /dev/null --write-out '%{http_code}' "https://make.fun/$path")
+            echo "$path HTTP $code"
+            test "$code" = 200
+          done
